@@ -18,6 +18,11 @@ find_library(CUDA_DRIVER_LIB
   HINTS $ENV{CUDA_HOME}/lib64/stubs /usr/local/cuda/lib64/stubs /opt/cuda/lib64/stubs
   REQUIRED
 )
+find_program(NVCC_EXECUTABLE
+  NAMES nvcc
+  HINTS $ENV{CUDA_HOME}/bin /opt/cuda/bin /usr/local/cuda/bin
+  REQUIRED
+)
 
 execute_process(
   COMMAND "${Python_EXECUTABLE}" "-c" "from jax import ffi; print(ffi.include_dir())"
@@ -42,10 +47,41 @@ if(NOT OPTIX_INCLUDE_DIR OR NOT EXISTS "${OPTIX_INCLUDE_DIR}/optix.h")
   set(OPTIX_INCLUDE_DIR "${optix_dev_SOURCE_DIR}/include")
 endif()
 
+set(SHADERS_CU "${CMAKE_CURRENT_SOURCE_DIR}/src/opteax/csrc/shaders.cu")
+set(PARAMS_H "${CMAKE_CURRENT_SOURCE_DIR}/src/opteax/csrc/params.h")
+set(SHADERS_OPTIXIR "${CMAKE_CURRENT_BINARY_DIR}/shaders.optixir")
+set(SHADERS_IR_H "${CMAKE_CURRENT_BINARY_DIR}/generated/shaders_ir.h")
+
+add_custom_command(
+  OUTPUT "${SHADERS_OPTIXIR}"
+  COMMAND "${NVCC_EXECUTABLE}"
+    --optix-ir -arch=sm_75 -O3 --use_fast_math
+    -I"${OPTIX_INCLUDE_DIR}"
+    -I"${CMAKE_CURRENT_SOURCE_DIR}/src/opteax/csrc"
+    "${SHADERS_CU}"
+    -o "${SHADERS_OPTIXIR}"
+  DEPENDS "${SHADERS_CU}" "${PARAMS_H}"
+  VERBATIM
+)
+add_custom_command(
+  OUTPUT "${SHADERS_IR_H}"
+  COMMAND "${Python_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/opteax/csrc/embed_ir.py"
+    "${SHADERS_OPTIXIR}"
+    "${SHADERS_IR_H}"
+    kShadersIr
+  DEPENDS "${SHADERS_OPTIXIR}" "${CMAKE_CURRENT_SOURCE_DIR}/src/opteax/csrc/embed_ir.py"
+  VERBATIM
+)
+
 nanobind_add_module(_optix_ffi STABLE_ABI NOMINSIZE
   src/opteax/csrc/optix_ffi.cpp
+  "${SHADERS_IR_H}"
 )
-target_include_directories(_optix_ffi PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/opteax/csrc")
+target_include_directories(_optix_ffi PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/opteax/csrc"
+  "${CMAKE_CURRENT_BINARY_DIR}/generated"
+)
 target_include_directories(_optix_ffi SYSTEM PRIVATE
   "${XLA_FFI_INCLUDE_DIR}"
   "${OPTIX_INCLUDE_DIR}"
