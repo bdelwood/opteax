@@ -1,5 +1,39 @@
-"""opteax: NVIDIA OptiX RT-core ray tracing for JAX via XLA FFI."""
+"""opteax: NVIDIA OptiX RT-core ray tracing for JAX via the XLA FFI."""
 
-from opteax.optix import Hit, Scene, any_hit, build, closest_hit_index, intersect
+from opteax.optix import (
+    Hit,
+    Scene,
+    any_hit,
+    build,
+    cache_capacity,
+    cache_size,
+    clear_cache,
+    closest_hit_index,
+    intersect,
+    rebuild_count,
+    refit,
+    release,
+    vertex_normals,
+)
 
-__all__ = ["Hit", "Scene", "any_hit", "build", "closest_hit_index", "intersect"]
+try:
+    from opteax._version import version as __version__
+except ImportError:  # a source tree that was never built
+    __version__ = "0.0.0+unknown"
+
+__all__ = [
+    "Hit",
+    "Scene",
+    "__version__",
+    "any_hit",
+    "build",
+    "cache_capacity",
+    "cache_size",
+    "clear_cache",
+    "closest_hit_index",
+    "intersect",
+    "rebuild_count",
+    "refit",
+    "release",
+    "vertex_normals",
+]
