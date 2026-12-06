@@ -1,5 +1,18 @@
 # opteax
 
+[![CI status][ci-img]][ci-url]
+[![PyPI version][pypi-img]][pypi-url]
+[![Python versions][python-img]][pypi-url]
+[![License][license-img]][license-url]
+
+[ci-img]: https://img.shields.io/github/actions/workflow/status/bdelwood/opteax/ci.yml?branch=master&style=flat-square&label=CI
+[ci-url]: https://github.com/bdelwood/opteax/actions/workflows/ci.yml
+[pypi-img]: https://img.shields.io/pypi/v/opteax?style=flat-square&label=PyPI
+[pypi-url]: https://pypi.org/project/opteax/
+[python-img]: https://img.shields.io/pypi/pyversions/opteax?style=flat-square&label=Python
+[license-img]: https://img.shields.io/badge/license-MIT-yellow?style=flat-square
+[license-url]: https://github.com/bdelwood/opteax/blob/master/LICENSE
+
 NVIDIA OptiX hardware RT-core ray tracing for JAX via XLA FFI.
 
 ## Problem
