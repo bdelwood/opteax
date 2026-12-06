@@ -3,7 +3,29 @@ name: CI
 on:
   push:
     branches: [master, main]
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "benchmarks/**"
+      - "CMakeLists.txt"
+      - "pyproject.toml"
+      - "uv.lock"
+      - "justfile"
+      - ".clang-*"
+      - ".github/workflows/ci.yml"
+      - ".github/workflows/build.yml"
   pull_request:
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "benchmarks/**"
+      - "CMakeLists.txt"
+      - "pyproject.toml"
+      - "uv.lock"
+      - "justfile"
+      - ".clang-*"
+      - ".github/workflows/ci.yml"
+      - ".github/workflows/build.yml"
   workflow_dispatch:
 
 concurrency:
