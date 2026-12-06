@@ -81,8 +81,10 @@ jobs:
           rm -f cuda-keyring_1.1-1_all.deb
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cuda-driver-dev-13-5
+          stub=$(find /usr/local -path '*/stubs/libcuda.so' -print -quit)
+          test -n "$stub"
           mkdir -p /tmp/cuda-stubs
-          ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /tmp/cuda-stubs/libcuda.so.1
+          ln -sf "$stub" /tmp/cuda-stubs/libcuda.so.1
 
       - name: Run CPU tests against installed wheel
         working-directory: /tmp
