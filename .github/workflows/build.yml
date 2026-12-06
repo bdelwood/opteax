@@ -1,0 +1,94 @@
+name: Build
+
+# Builds the sdist and portable cp312-abi3 manylinux_2_28 CUDA-13 wheel, then verifies
+# the installed wheel on CPU (no GPU is required to build or run non-GPU tests).
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sdist:
+    name: Build sdist
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.14"
+
+      - name: Build source distribution
+        run: |
+          uv sync --frozen --only-group build
+          uv build --sdist --no-build-isolation
+
+      - name: Check release tag matches sdist version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: test -f "dist/opteax-${GITHUB_REF_NAME#v}.tar.gz"
+
+      - name: Upload sdist
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  wheel:
+    name: Build cu13 abi3 wheel (manylinux_2_28, x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Build wheel
+        uses: pypa/cibuildwheel@f9b966cfadf4109556cadc5bb39ddb72d0ce664e # v4.3.5
+
+      - name: Upload wheel
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel
+          path: ./wheelhouse/*.whl
+          if-no-files-found: error
+
+  test-wheel:
+    name: Test installed wheel (CPU)
+    needs: wheel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.14"
+
+      - name: Download wheel
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wheel
+          path: dist
+
+      - name: Install CUDA driver stub for CPU-only import
+        run: |
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          rm -f cuda-keyring_1.1-1_all.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cuda-driver-dev-13-5
+          mkdir -p /tmp/cuda-stubs
+          ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /tmp/cuda-stubs/libcuda.so.1
+
+      - name: Run CPU tests against installed wheel
+        working-directory: /tmp
+        env:
+          JAX_PLATFORMS: cpu
+          LD_LIBRARY_PATH: /tmp/cuda-stubs
+        run: |
+          uv run --isolated --with "$GITHUB_WORKSPACE"/dist/*.whl --with pytest \
+            pytest -c "$GITHUB_WORKSPACE"/pyproject.toml -m "not gpu" -v "$GITHUB_WORKSPACE"/tests

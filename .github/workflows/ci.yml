@@ -1,0 +1,125 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint and format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.14"
+
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
+
+      - name: Install clang-format
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-format
+
+      - name: Check Python and C++ lint and formatting
+        run: |
+          uv sync --frozen --only-group dev
+          just lint
+
+  types:
+    name: Types
+    runs-on: ubuntu-latest
+    env:
+      UV_FROZEN: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.14"
+
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
+
+      - name: Check types and coverage
+        run: |
+          uv sync --frozen --no-install-project --no-default-groups --group dev
+          just types
+          uv run --no-sync pyrefly coverage check src/opteax --strict --fail-under 100
+
+  tidy:
+    name: C++ clang-tidy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.14"
+
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
+
+      - name: Install CUDA 13 compiler, stubs, and clang-tidy
+        run: |
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          rm -f cuda-keyring_1.1-1_all.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cuda-nvcc-13-5 cuda-cudart-dev-13-5 cuda-driver-dev-13-5 \
+            clang-tidy cmake ninja-build
+
+      - name: Compile extension and run clang-tidy
+        env:
+          CUDA_HOME: /usr/local/cuda
+          UV_PYTHON_PREFERENCE: only-managed
+        run: |
+          rm -rf build
+          just sync --frozen
+          just tidy
+
+  build:
+    name: Build and test distributions
+    needs: [lint, types]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build.yml
+
+  # Disabled for now. To enable GPU tests on a GCP Cloud Run L4 job for owner commits and
+  # approved PRs, create environment gcp-gpu (with required reviewers), set repo variables
+  # GCP_WORKLOAD_IDENTITY_PROVIDER, GCP_SERVICE_ACCOUNT, GCP_REGION, and GCP_RUN_JOB, and
+  # remove if: false below.
+  gpu-tests:
+    name: GPU tests (GCP)
+    if: false
+    needs: [lint, types, build]
+    runs-on: ubuntu-latest
+    environment: gcp-gpu
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - name: Run GPU test suite on Cloud Run L4 job
+        run: >-
+          gcloud run jobs execute "${{ vars.GCP_RUN_JOB }}"
+          --region "${{ vars.GCP_REGION }}"
+          --update-env-vars "COMMIT_SHA=${{ github.sha }}"
+          --wait
