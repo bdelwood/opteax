@@ -23,8 +23,11 @@ body = """
 {% else -%}
     ## [Unreleased]
 {% endif %}
-{% if message and message | trim != version -%}
-{{ message | trim }}
+{% if message -%}
+    {% set clean_message = message | split(pat="-----BEGIN ") | first | trim -%}
+    {% if clean_message and clean_message != version -%}
+{{ clean_message }}
+    {% endif -%}
 {% endif -%}
 
 {% for group, commits in commits | group_by(attribute="group") %}
