@@ -1,0 +1,11 @@
+# Google C++ style with 100-column lines and 4-space indentation.
+BasedOnStyle: Google
+ColumnLimit: 100
+IndentWidth: 4
+AccessModifierOffset: -4
+ContinuationIndentWidth: 4
+DerivePointerAlignment: false
+PointerAlignment: Left
+# Preserve manual include groups: STL, CUDA/OptiX, bindings, project headers.
+IncludeBlocks: Preserve
+AlignEscapedNewlines: Right

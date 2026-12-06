@@ -1,20 +1,176 @@
 [project]
 name = "opteax"
-version = "0.1.0"
+dynamic = ["version"]
 description = "NVIDIA OptiX RT-core ray tracing for JAX via XLA FFI"
+authors = [
+    { name = "Brodi Elwood", email = "bdelwood@fas.harvard.edu" },
+]
+# nanobind stable ABI requires CPython >= 3.12; one cp312-abi3 wheel covers later versions.
 requires-python = ">=3.12"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["optix", "ray-tracing", "bvh", "jax", "gpu"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: Scientific/Engineering :: Physics",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: C++",
+    "Typing :: Typed",
+]
 dependencies = [
+    # jaxlib supplies both the XLA FFI headers and the CUDA runtime wheels.
     "jax[cuda13]>=0.8.0",
 ]
 
-[build-system]
-requires = [
-    "scikit-build-core>=0.10",
+[project.urls]
+Homepage = "https://github.com/bdelwood/opteax"
+Repository = "https://github.com/bdelwood/opteax"
+Issues = "https://github.com/bdelwood/opteax/issues"
+Changelog = "https://github.com/bdelwood/opteax/releases"
+
+[dependency-groups]
+testing = [
+    "pytest>=8",
+]
+# Build backend runs without isolation against this environment's jaxlib headers.
+build = [
+    "hatchling>=1.24",
+    "hatch-vcs",
+    "scikit-build-core[hatchling]>=0.10",
     "nanobind>=2.0",
     "ninja",
 ]
-build-backend = "scikit_build_core.build"
+dev = [
+    { include-group = "testing" },
+    { include-group = "build" },
+    "ruff>=0.17.4",
+    "pre-commit>=3",
+    "pyrefly>=1.5",
+    "jax-pyrefly-stubs>=1.5",
+]
+
+[tool.uv]
+no-build-isolation-package = ["opteax"]
+
+[build-system]
+requires = [
+    "hatchling>=1.24",
+    "hatch-vcs",
+    "scikit-build-core[hatchling]>=0.10",
+    "nanobind>=2.0",
+    # CMake queries XLA FFI header paths from jaxlib.
+    "jax[cuda13]>=0.8.0",
+]
+build-backend = "hatchling.build"
+
+[tool.hatch]
+version.source = "vcs"
+version.vcs = "git"
+version.raw-options.version_scheme = "no-guess-dev"
+build.hooks.vcs.version-file = "src/opteax/_version.py"
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "src/opteax",
+    "CMakeLists.txt",
+    "LICENSE",
+    "README.md",
+    "tests",
+    "benchmarks",
+    "justfile",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/opteax"]
+
+# hatchling manages package metadata and VCS versioning; scikit-build compiles CMake.
+[tool.hatch.build.targets.wheel.hooks.scikit-build]
+experimental = true
 
 [tool.scikit-build]
 minimum-version = "0.10"
 wheel.py-api = "cp312"
+build-dir = "build/{wheel_tag}"
+editable.rebuild = true
+
+[tool.pytest.ini_options]
+minversion = "8"
+addopts = ["-ra", "--strict-markers", "--strict-config"]
+testpaths = ["tests"]
+xfail_strict = true
+markers = [
+    "gpu: requires an NVIDIA RTX GPU with OptiX support",
+]
+
+[tool.ruff]
+line-length = 100
+show-fixes = true
+
+[tool.ruff.lint]
+extend-select = [
+    "ANN", "ARG", "C901", "D", "E731", "EM", "INP", "NPY", "PLR0913",
+    "PT", "PTH", "RUF100", "S101", "SLF", "T20",
+]
+ignore = [
+    # Skip docstrings on dunder/magic methods and __init__.
+    "D105",
+    "D106",
+    "D107",
+    "D206",
+    # Native module must import after jax.devices() creates the CUDA context.
+    "E402",
+]
+
+[tool.ruff.lint.pylint]
+max-args = 8
+
+[tool.ruff.lint.mccabe]
+max-complexity = 15
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "D100", "D103", "INP001", "ANN", "C901", "PT011", "T20"]
+"benchmarks/**" = ["S101", "D", "INP001", "ANN", "C901", "PLR0913", "T20"]
+# Build-time codegen script, not an importable package module.
+"src/opteax/csrc/embed_ir.py" = ["INP001"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.codespell]
+skip = "uv.lock"
+
+[tool.pyrefly]
+python-version = "3.12"
+search-path = ["src", "."]
+project-excludes = ["**/.venv*", "**/_version.py", "build", "third_party"]
+
+[tool.pyrefly.errors]
+uninitialized-instance-variable = "error"
+untyped-import = "ignore"
+
+# Portable cp312-abi3 manylinux_2_28 wheel build for CUDA 13 (covers CPython >= 3.12).
+[tool.cibuildwheel]
+build = "cp312-*"
+skip = "*-musllinux*"
+archs = ["x86_64"]
+# Importing opteax initializes a CUDA/OptiX context, which cannot run on CPU-only build runners.
+test-command = ""
+
+[tool.cibuildwheel.linux]
+manylinux-x86_64-image = "manylinux_2_28"
+# Install only nvcc, CUDA runtime headers, and driver stubs inside the manylinux container.
+before-all = "dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo && dnf install -y cuda-nvcc-13-0 cuda-cudart-devel-13-0 cuda-driver-devel-13-0"
+# Install build dependencies and jaxlib in the build Python so CMake finds XLA FFI and CUDA headers.
+before-build = "pip install 'hatchling>=1.24' hatch-vcs 'scikit-build-core[hatchling]>=0.10' 'nanobind>=2.0' ninja 'jax[cuda13]>=0.8.0'"
+build-frontend = { name = "pip", args = ["--no-build-isolation"] }
+# Do not vendor libcudart (supplied by jax[cuda13] via RPATH) or libcuda (supplied by host driver).
+repair-wheel-command = "auditwheel repair --exclude libcudart.so.13 --exclude libcuda.so.1 -w {dest_dir} {wheel}"
+
+[tool.cibuildwheel.linux.environment]
+CUDA_HOME = "/usr/local/cuda"

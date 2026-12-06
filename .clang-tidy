@@ -1,0 +1,29 @@
+# Bug, performance, and modernization checks. Formatting is owned by clang-format;
+# disabled checks conflict with C APIs wrapped here (zero-initialized OptiX/CUDA structs,
+# bitwise OR on flag enums, untyped pointer arrays, and integer device addresses from Python).
+Checks: >
+  -*,
+  bugprone-*,
+  clang-analyzer-*,
+  modernize-*,
+  performance-*,
+  readability-*,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-invalid-enum-default-initialization,
+  -bugprone-macro-parentheses,
+  -bugprone-multi-level-implicit-pointer-conversion,
+  -bugprone-signed-bitwise,
+  -modernize-avoid-c-arrays,
+  -modernize-use-trailing-return-type,
+  -performance-enum-size,
+  -performance-no-int-to-ptr,
+  -readability-braces-around-statements,
+  -readability-function-cognitive-complexity,
+  -readability-identifier-length,
+  -readability-implicit-bool-conversion,
+  -readability-magic-numbers,
+  -readability-math-missing-parentheses,
+  -readability-trailing-comma,
+  -readability-uppercase-literal-suffix
+HeaderFilterRegex: "src/opteax/csrc/.*"
+WarningsAsErrors: "*"

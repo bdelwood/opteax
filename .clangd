@@ -1,0 +1,4 @@
+# Point clangd at CMake's compile database so it resolves CUDA, OptiX, XLA, and
+# generated headers. Run just sync once to generate it.
+CompileFlags:
+  CompilationDatabase: build/cp312-abi3-linux_x86_64
