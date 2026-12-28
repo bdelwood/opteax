@@ -3,6 +3,7 @@
 from opteax.optix import (
     Hit,
     Scene,
+    all_hits,
     any_hit,
     build,
     cache_capacity,
@@ -25,6 +26,7 @@ __all__ = [
     "Hit",
     "Scene",
     "__version__",
+    "all_hits",
     "any_hit",
     "build",
     "cache_capacity",

@@ -356,3 +356,114 @@ def test_concurrent_refit_and_trace():
     with ThreadPoolExecutor(max_workers=6) as pool:
         for fut in [pool.submit(work, s) for s in range(6)]:
             fut.result()
+
+
+def check_hits(indices, counts, expected: list[set[int]]) -> None:
+    """Assert non-overflowing all_hits output matches expected sets with -1 padding."""
+    idx, cnt = np.asarray(indices).reshape(-1, indices.shape[-1]), np.asarray(counts).ravel()
+    for row, n, exp in zip(idx, cnt, expected):
+        assert int(n) == len(exp)
+        assert set(row[:n].tolist()) == exp
+        assert np.all(row[n:] == -1)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype", [jnp.float64, jnp.float32])
+def test_all_hits_point_ray_and_overflow(dtype):
+    """Point-in-AABB, ray-segment all_hits, f64 boundary conservatism, overflow, and empties."""
+    rng, np_dt = np.random.default_rng(123), np.float64 if dtype == jnp.float64 else np.float32
+    lo = rng.uniform(-1.5, 1.5, size=(200, 3)).astype(np_dt)
+    hi = (lo + rng.uniform(0.3, 1.2, size=(200, 3))).astype(np_dt)
+    lo[0] = hi[0] = np.array([0.25, -0.5, 0.75], np_dt)  # 0-D point box
+    lo[1], hi[1] = np.array([-1.0, -1.0, 0.5], np_dt), np.array([1.0, 1.0, 0.5], np_dt)
+    boxes = np.concatenate([lo, hi], -1)
+    pts = np.vstack(
+        [rng.uniform(-2.2, 2.2, (80, 3)), [[0.25, -0.5, 0.75], [0.0, 0.0, 0.5]]]
+    ).astype(np_dt)
+    sc = opteax.build(jnp.asarray(boxes.reshape(-1, 2, 3), dtype=dtype))
+    exp = [
+        set(np.flatnonzero(np.all((p >= boxes[:, :3]) & (p <= boxes[:, 3:]), -1)).tolist())
+        for p in pts
+    ]
+    check_hits(*jax.jit(lambda s, p: opteax.all_hits(s, p, max_hits=64))(sc, jnp.asarray(pts)), exp)
+
+    # Overflow reports true count (> max_hits) without silent truncation, including max_hits=0.
+    nested = opteax.build(
+        jnp.asarray(
+            np.concatenate([-np.ones((16, 3)), np.ones((16, 3))], -1)
+            * np.linspace(0.5, 2.0, 16)[:, None],
+            dtype=dtype,
+        )
+    )
+    idx, cnt = opteax.all_hits(
+        nested, jnp.array([[0.0, 0.0, 0.0], [9.0, 0.0, 0.0]], dtype), max_hits=4
+    )
+    eq(cnt, [16, 0])
+    assert len(set(np.asarray(idx[0]).tolist())) == 4
+    eq(idx[1], [-1] * 4)
+    eq(opteax.all_hits(nested, jnp.zeros((1, 3), dtype), max_hits=0)[1], [16])
+
+    if dtype == jnp.float64:
+        a, b = 1.0 + 1e-10, 1.0 + 3e-10
+        f64_sc = opteax.build(jnp.array([[a, a, a, b, b, b]], jnp.float64))
+        bp = jnp.array([[a, a, a], [b, b, b], [a - 1e-12, a, a], [b + 1e-12, b, b]], jnp.float64)
+        eq(opteax.all_hits(f64_sc, bp, max_hits=4, exact=False)[1], [1, 1, 1, 1])
+        check_hits(*opteax.all_hits(f64_sc, bp, max_hits=4, exact=True), [{0}, {0}, set(), set()])
+        # Ray-segment all_hits: oblique, axis-aligned (zero components), zero-dir, and [tmin, tmax].
+        r_boxes = np.array([[1, -0.5, -0.5, 2, 0.5, 0.5], [4, -0.5, -0.5, 5, 0.5, 0.5]], np.float32)
+        r_sc = opteax.build(jnp.asarray(r_boxes))
+        ro = jnp.array([[0, 0, 0], [0, 0, 0], [1.5, 0, 0], [0, 0, 0]], jnp.float32)
+        rd = jnp.array([[1, 0, 0], [1, 0.1, 0], [0, 0, 0], [0, 1, 0]], jnp.float32)
+        check_hits(
+            *opteax.all_hits(r_sc, ro, rd, max_hits=8, tmin=0.0, tmax=10.0),
+            [{0, 1}, {0, 1}, {0}, set()],
+        )
+        check_hits(
+            *opteax.all_hits(r_sc, ro, rd, max_hits=8, tmin=0.5, tmax=3.0), [{0}, {0}, {0}, set()]
+        )
+        # Empty AABB scene (N=0) and empty queries (R=0).
+        empty = opteax.build(jnp.zeros((0, 6), jnp.float64))
+        eq(opteax.all_hits(empty, jnp.zeros((2, 3), jnp.float64), max_hits=4)[1], [0, 0])
+        assert opteax.all_hits(r_sc, jnp.zeros((0, 3), jnp.float32), max_hits=4)[0].shape == (0, 4)
+
+
+@pytest.mark.gpu
+def test_all_hits_refit_vmap_and_lifecycle():
+    """Unified Scene refit (0 rebuilds), leaf edits, release, nested vmap, and cache coexistence."""
+    boxes = jnp.array([[-1, -1, -1, 1, 1, 1], [2, -1, -1, 4, 1, 1]], jnp.float64)
+    sc = opteax.build(boxes, allow_update=True)
+    pts = jnp.array([[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]], jnp.float64)
+
+    # Nested vmap over query grid and vmap over batched scenes.
+    grid = jnp.stack(
+        [
+            *jnp.meshgrid(jnp.linspace(-0.5, 3.5, 4), jnp.linspace(-0.5, 0.5, 3), indexing="ij"),
+            jnp.zeros((4, 3)),
+        ],
+        -1,
+    )
+    d_idx, d_cnt = opteax.all_hits(sc, grid, max_hits=4)
+    v_idx, v_cnt = jax.jit(jax.vmap(jax.vmap(lambda p: opteax.all_hits(sc, p, max_hits=4))))(grid)
+    eq(v_cnt, d_cnt)
+    eq(v_idx, d_idx)
+    batched = boxes[None] + jnp.array([0.0, 5.0, -5.0])[:, None, None]
+    eq(
+        jax.jit(jax.vmap(lambda b: opteax.all_hits(opteax.build(b), pts, max_hits=4)[1]))(batched),
+        [[1, 1], [0, 0], [0, 0]],
+    )
+
+    # Multi-step jitted refit (0 rebuilds), leaf edit detection, release, and triangle coexistence.
+    refit_jit, before, cur = jax.jit(opteax.refit), opteax.rebuild_count(), sc
+    for dx in (1.0, 2.0, 3.0):
+        cur = refit_jit(cur, boxes + jnp.array([dx, 0, 0, dx, 0, 0]))
+    assert opteax.rebuild_count() == before
+    eq(opteax.all_hits(cur, jnp.array([[3.0, 0.0, 0.0]]), max_hits=4)[1], [1])
+    eq(opteax.all_hits(sc, jnp.array([[0.0, 0.0, 0.0]]), max_hits=4)[1], [1])
+
+    before = opteax.rebuild_count()
+    edited = dataclasses.replace(sc, vertices=boxes + 20.0)
+    eq(opteax.all_hits(edited, jnp.array([[20.0, 20.0, 20.0]]), max_hits=4)[1], [1])
+    assert opteax.rebuild_count() == before + 1
+    assert opteax.release(edited) is True
+    assert bool(probe(opteax.build(*paraboloid(10, 10))).hit[0])
+    eq(opteax.all_hits(sc, jnp.array([[0.0, 0.0, 0.0]]), max_hits=4)[1], [1])

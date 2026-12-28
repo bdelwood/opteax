@@ -90,13 +90,15 @@ struct Runtime {
     cudaEvent_t done = nullptr;
     OptixDeviceContext context = nullptr;
     OptixModule module = nullptr;
-    OptixProgramGroup groups[3] = {};  // 0: raygen, 1: miss, 2: hitgroup
+    OptixProgramGroup groups[6] = {};  // 0..2: tri (rg,ms,hg); 3..5: aabb (rg,ms,hg)
     OptixPipeline pipeline = nullptr;
     OptixShaderBindingTable sbt = {};
+    OptixShaderBindingTable aabb_sbt = {};
     void* sbt_records = nullptr;
     void* params = nullptr;
     CUmodule kernels = nullptr;
     CUfunction prepare = nullptr;
+    CUfunction prepare_aabbs = nullptr;
     // Device int32 raised by kernels.cu:prepare on mismatch or out-of-range face index.
     void* flag = nullptr;
 
@@ -159,12 +161,13 @@ ffi::Error create_runtime(int device, std::unique_ptr<Runtime>* out) {
     pipe_opts.numAttributeValues = 2;  // hardware triangle barycentrics (u, v)
     pipe_opts.pipelineLaunchParamsVariableName = "params";
     pipe_opts.pipelineLaunchParamsSizeInBytes = sizeof(LaunchParams);
-    pipe_opts.usesPrimitiveTypeFlags = OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE;
+    pipe_opts.usesPrimitiveTypeFlags =
+        OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE | OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM;
     TRY(logged(optixModuleCreate(rt->context, &mod_opts, &pipe_opts,
                                  reinterpret_cast<const char*>(kShadersIr), kShadersIr_size, log,
                                  &log_size, &rt->module)));
 
-    OptixProgramGroupDesc descs[3] = {};
+    OptixProgramGroupDesc descs[6] = {};
     descs[0].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
     descs[0].raygen = {rt->module, "__raygen__trace"};
     descs[1].kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
@@ -172,36 +175,47 @@ ffi::Error create_runtime(int device, std::unique_ptr<Runtime>* out) {
     descs[2].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
     descs[2].hitgroup.moduleCH = rt->module;
     descs[2].hitgroup.entryFunctionNameCH = "__closesthit__trace";
+    descs[3].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
+    descs[3].raygen = {rt->module, "__raygen__all_aabbs"};
+    descs[4].kind = OPTIX_PROGRAM_GROUP_KIND_MISS;  // null miss: leave payload count intact
+    descs[5].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+    descs[5].hitgroup.moduleIS = rt->module;
+    descs[5].hitgroup.entryFunctionNameIS = "__intersection__aabb";
     OptixProgramGroupOptions group_opts = {};
     TRY(logged(
-        optixProgramGroupCreate(rt->context, descs, 3, &group_opts, log, &log_size, rt->groups)));
+        optixProgramGroupCreate(rt->context, descs, 6, &group_opts, log, &log_size, rt->groups)));
 
     // Default OptiX stack sizes suffice for maxTraceDepth=1 with no callables or motion.
     OptixPipelineLinkOptions link_opts = {};
     link_opts.maxTraceDepth = 1;
-    TRY(logged(optixPipelineCreate(rt->context, &pipe_opts, &link_opts, rt->groups, 3, log,
+    TRY(logged(optixPipelineCreate(rt->context, &pipe_opts, &link_opts, rt->groups, 6, log,
                                    &log_size, &rt->pipeline)));
 
     // Pack header-only SBT records (all shader inputs live in constant LaunchParams).
     struct alignas(OPTIX_SBT_RECORD_ALIGNMENT) Record {
         char header[OPTIX_SBT_RECORD_HEADER_SIZE];
-    } records[3] = {};
-    for (int i = 0; i < 3; ++i) TRY(optixSbtRecordPackHeader(rt->groups[i], &records[i]));
+    } records[6] = {};
+    for (int i = 0; i < 6; ++i) TRY(optixSbtRecordPackHeader(rt->groups[i], &records[i]));
     TRY(cudaMalloc(&rt->sbt_records, sizeof(records)));
     TRY(cudaMemcpy(rt->sbt_records, records, sizeof(records), cudaMemcpyHostToDevice));
-    const CUdeviceptr base = dptr(rt->sbt_records);
-    rt->sbt.raygenRecord = base;
-    rt->sbt.missRecordBase = base + sizeof(Record);
-    rt->sbt.missRecordStrideInBytes = sizeof(Record);
-    rt->sbt.missRecordCount = 1;
-    rt->sbt.hitgroupRecordBase = base + 2 * sizeof(Record);
-    rt->sbt.hitgroupRecordStrideInBytes = sizeof(Record);
-    rt->sbt.hitgroupRecordCount = 1;
+    const auto bind_sbt = [&](OptixShaderBindingTable& table, int offset) {
+        const CUdeviceptr base = dptr(rt->sbt_records) + offset * sizeof(Record);
+        table.raygenRecord = base;
+        table.missRecordBase = base + sizeof(Record);
+        table.missRecordStrideInBytes = sizeof(Record);
+        table.missRecordCount = 1;
+        table.hitgroupRecordBase = base + 2 * sizeof(Record);
+        table.hitgroupRecordStrideInBytes = sizeof(Record);
+        table.hitgroupRecordCount = 1;
+    };
+    bind_sbt(rt->sbt, 0);
+    bind_sbt(rt->aabb_sbt, 3);
 
     // cuModuleLoadData requires NUL-terminated PTX text.
     const std::string ptx(reinterpret_cast<const char*>(kKernelsPtx), kKernelsPtx_size);
     TRY(cuModuleLoadData(&rt->kernels, ptx.c_str()));
     TRY(cuModuleGetFunction(&rt->prepare, rt->kernels, "prepare"));
+    TRY(cuModuleGetFunction(&rt->prepare_aabbs, rt->kernels, "prepare_aabbs"));
     TRY(cudaEventCreateWithFlags(&rt->done, cudaEventDisableTiming));
     TRY(cudaMalloc(&rt->params, sizeof(LaunchParams)));
     TRY(cudaMalloc(&rt->flag, sizeof(int32_t)));
@@ -225,13 +239,14 @@ ffi::Error current_runtime(Runtime** out) {
     return ffi::Error::Success();
 }
 
-// Validated view of caller mesh buffers (vertices are float32, or float64 when wide).
+// Validated view of caller geometry (triangles or custom AABBs; float64 when wide).
 struct Mesh {
-    const void* vertices = nullptr;
-    const int32_t* faces = nullptr;
+    const void* vertices = nullptr;  // (V, 3) vertices or (N, 6) aabbs when aabb is true
+    const int32_t* faces = nullptr;  // (F, 3) face indices, nullptr when aabb is true
     bool wide = false;
-    int64_t num_vertices = 0;
-    int64_t num_faces = 0;
+    bool aabb = false;
+    int64_t num_vertices = 0;  // V for triangles, N for aabbs
+    int64_t num_faces = 0;     // F for triangles, 0 for aabbs
 };
 
 ffi::Error mesh_of(ffi::AnyBuffer& vertices, ffi::Buffer<ffi::S32>& faces, Mesh* mesh) {
@@ -252,27 +267,43 @@ ffi::Error mesh_of(ffi::AnyBuffer& vertices, ffi::Buffer<ffi::S32>& faces, Mesh*
     return ffi::Error::Success();
 }
 
+ffi::Error aabbs_of(ffi::AnyBuffer& aabbs, Mesh* mesh) {
+    if (aabbs.element_type() != ffi::F32 && aabbs.element_type() != ffi::F64) {
+        return ffi::Error::InvalidArgument("opteax aabbs must be float32 or float64");
+    }
+    mesh->vertices = aabbs.untyped_data();
+    mesh->wide = aabbs.element_type() == ffi::F64;
+    mesh->aabb = true;
+    mesh->num_vertices = static_cast<int64_t>(aabbs.element_count() / 6);
+    // kernels.cu:prepare_aabbs indexes words in 32-bit unsigned int.
+    if (mesh->num_vertices >= (int64_t{1} << 32) / 6) {
+        return ffi::Error::InvalidArgument("opteax supports fewer than 2^32 / 6 AABBs");
+    }
+    return ffi::Error::Success();
+}
+
 // Cached OptiX GAS together with the float32/int32 copies it was built from.
 // token and source are protected by Cache::mu; geometry/build state by rt->mu.
 struct Gas {
     Runtime* rt = nullptr;
     int32_t token = 0;
-    // Caller's leased (vertices, faces) device pointers, or null when unleased.
+    // Caller's leased (vertices, faces) or (aabbs, nullptr) device pointers.
     const void* source[2] = {};
     OptixTraversableHandle handle = 0;
     void* buffer = nullptr;
     size_t bytes = 0;
-    void* kept_vertices = nullptr;
+    void* kept_vertices = nullptr;  // float3 vertices or OptixAabb array when aabb is true
     void* kept_faces = nullptr;
     int64_t num_vertices = 0;
     int64_t num_faces = 0;
+    bool aabb = false;
     bool updatable = false;
     // True when an unproven scene rebuilt under an evicted token; callers must verify
     // geometry rather than trusting the token alone.
     bool claimed = false;
 
     [[nodiscard]] bool fits(const Mesh& m) const {
-        return num_vertices == m.num_vertices && num_faces == m.num_faces;
+        return aabb == m.aabb && num_vertices == m.num_vertices && num_faces == m.num_faces;
     }
 
     ~Gas() {
@@ -322,8 +353,9 @@ struct Cache {
                               bool refittable = false) {
         std::scoped_lock lock(mu);
         const auto it = std::find_if(entries.begin(), entries.end(), [&](const auto& g) {
-            if (g->rt != rt) return false;
+            if (g->rt != rt || g->aabb != m.aabb) return false;
             if (token > 0) return g->token == token;
+            if (g->aabb) return !refittable && g->source[0] == m.vertices;
             if (g->source[1] != m.faces) return false;
             return refittable ? g->updatable && g->fits(m) : g->source[0] == m.vertices;
         });
@@ -347,7 +379,7 @@ struct Cache {
         }
         const int dev = gas->rt->device;
         gas->source[0] = leased_ptr(dev, m.vertices);
-        gas->source[1] = leased_ptr(dev, m.faces);
+        gas->source[1] = m.aabb ? nullptr : leased_ptr(dev, m.faces);
         return gas->token;
     }
 
@@ -356,9 +388,9 @@ struct Cache {
         return gas.source[1] == m.faces;
     }
 
-    bool both_leased(const Runtime* rt, const Mesh& m) {
+    bool leased(const Runtime* rt, const Mesh& m) {
         std::scoped_lock lock(mu);
-        return leased_ptr(rt->device, m.vertices) && leased_ptr(rt->device, m.faces);
+        return leased_ptr(rt->device, m.vertices) && (m.aabb || leased_ptr(rt->device, m.faces));
     }
 
     void unlease(int device, const void* array) {
@@ -390,26 +422,38 @@ auto& cache = *new Cache();
 
 enum class Words { skip, fill, compare };
 
-// Launches kernels.cu:prepare on mesh against gas's kept copies. When flagged
-// is non-null, reads back the error/mismatch flag (blocks on stream). Caller holds rt->mu.
+// Launches kernels.cu:prepare (or prepare_aabbs) on mesh against gas's kept copies. When
+// flagged is non-null, reads back the error/mismatch flag (blocks on stream). Caller holds rt->mu.
 ffi::Error prepare(Runtime* rt, cudaStream_t stream, const Mesh& mesh, const Gas& gas,
                    Words vertices, Words faces, bool* flagged) {
-    const auto v_words =
-        static_cast<unsigned int>(vertices == Words::skip ? 0 : 3 * mesh.num_vertices);
-    const auto f_words = static_cast<unsigned int>(faces == Words::skip ? 0 : 3 * mesh.num_faces);
+    const unsigned int block = 256;
     const unsigned int wide = mesh.wide;
     const unsigned int cmp_v = vertices == Words::compare;
-    const unsigned int cmp_f = faces == Words::compare;
-    const void* args[] = {&mesh.vertices, &mesh.faces, &gas.kept_vertices, &gas.kept_faces,
-                          &rt->flag,      &v_words,    &f_words,           &wide,
-                          &cmp_v,         &cmp_f};
-    const unsigned int block = 256;
-    const unsigned int blocks = (std::max(v_words, f_words) + block - 1) / block;
-    TRY(rt->enqueue(stream, [&] {
-        if (flagged != nullptr) TRY(cudaMemsetAsync(rt->flag, 0, sizeof(int32_t), stream));
-        return status(cuLaunchKernel(rt->prepare, blocks, 1, 1, block, 1, 1, 0, stream,
-                                     const_cast<void**>(args), nullptr));
-    }));
+    if (mesh.aabb) {
+        const auto words = static_cast<unsigned int>(6 * mesh.num_vertices);
+        const void* args[] = {&mesh.vertices, &gas.kept_vertices, &rt->flag, &words, &wide, &cmp_v};
+        const unsigned int blocks = (words + block - 1) / block;
+        TRY(rt->enqueue(stream, [&] {
+            if (flagged != nullptr) TRY(cudaMemsetAsync(rt->flag, 0, sizeof(int32_t), stream));
+            return status(cuLaunchKernel(rt->prepare_aabbs, blocks, 1, 1, block, 1, 1, 0, stream,
+                                         const_cast<void**>(args), nullptr));
+        }));
+    } else {
+        const auto v_words =
+            static_cast<unsigned int>(vertices == Words::skip ? 0 : 3 * mesh.num_vertices);
+        const auto f_words =
+            static_cast<unsigned int>(faces == Words::skip ? 0 : 3 * mesh.num_faces);
+        const unsigned int cmp_f = faces == Words::compare;
+        const void* args[] = {&mesh.vertices, &mesh.faces, &gas.kept_vertices, &gas.kept_faces,
+                              &rt->flag,      &v_words,    &f_words,           &wide,
+                              &cmp_v,         &cmp_f};
+        const unsigned int blocks = (std::max(v_words, f_words) + block - 1) / block;
+        TRY(rt->enqueue(stream, [&] {
+            if (flagged != nullptr) TRY(cudaMemsetAsync(rt->flag, 0, sizeof(int32_t), stream));
+            return status(cuLaunchKernel(rt->prepare, blocks, 1, 1, block, 1, 1, 0, stream,
+                                         const_cast<void**>(args), nullptr));
+        }));
+    }
     if (flagged == nullptr) return ffi::Error::Success();
     int32_t flag = 0;
     TRY(read_i32(stream, rt->flag, &flag));
@@ -438,15 +482,19 @@ ffi::Error accel_build(Runtime* rt, cudaStream_t stream, const Mesh& mesh, bool 
     auto built = update ? *gas : std::make_shared<Gas>();
     if (!update) {
         built->rt = rt;
+        built->aabb = mesh.aabb;
         built->num_vertices = mesh.num_vertices;
         built->num_faces = mesh.num_faces;
         built->updatable = updatable;
-        TRY(cudaMalloc(&built->kept_vertices, 3 * mesh.num_vertices * sizeof(float)));
-        TRY(cudaMalloc(&built->kept_faces, 3 * mesh.num_faces * sizeof(int32_t)));
+        const size_t geom_floats = (mesh.aabb ? 6 : 3) * static_cast<size_t>(mesh.num_vertices);
+        TRY(cudaMalloc(&built->kept_vertices, geom_floats * sizeof(float)));
+        if (!mesh.aabb) {
+            TRY(cudaMalloc(&built->kept_faces, 3 * mesh.num_faces * sizeof(int32_t)));
+        }
     }
 
     bool flagged = false;
-    Words face_op = Words::fill;
+    Words face_op = mesh.aabb ? Words::skip : Words::fill;
     if (update) face_op = faces_differ != nullptr ? Words::compare : Words::skip;
     TRY(prepare(rt, stream, mesh, *built, Words::fill, face_op,
                 face_op == Words::skip ? nullptr : &flagged));
@@ -454,20 +502,30 @@ ffi::Error accel_build(Runtime* rt, cudaStream_t stream, const Mesh& mesh, bool 
     if (faces_differ != nullptr) *faces_differ = flagged;
     if (flagged) return ffi::Error::Success();
 
-    CUdeviceptr d_vertices = dptr(built->kept_vertices);
-    unsigned int geom_flags = OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT;
+    CUdeviceptr d_geom = dptr(built->kept_vertices);
+    unsigned int geom_flags = mesh.aabb ? OPTIX_GEOMETRY_FLAG_REQUIRE_SINGLE_ANYHIT_CALL
+                                        : OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT;
     OptixBuildInput input = {};
-    input.type = OPTIX_BUILD_INPUT_TYPE_TRIANGLES;
-    input.triangleArray.vertexFormat = OPTIX_VERTEX_FORMAT_FLOAT3;
-    input.triangleArray.vertexStrideInBytes = 3 * sizeof(float);
-    input.triangleArray.numVertices = static_cast<unsigned int>(mesh.num_vertices);
-    input.triangleArray.vertexBuffers = &d_vertices;
-    input.triangleArray.indexFormat = OPTIX_INDICES_FORMAT_UNSIGNED_INT3;
-    input.triangleArray.indexStrideInBytes = 3 * sizeof(int32_t);
-    input.triangleArray.numIndexTriplets = static_cast<unsigned int>(mesh.num_faces);
-    input.triangleArray.indexBuffer = dptr(built->kept_faces);
-    input.triangleArray.flags = &geom_flags;
-    input.triangleArray.numSbtRecords = 1;
+    if (mesh.aabb) {
+        input.type = OPTIX_BUILD_INPUT_TYPE_CUSTOM_PRIMITIVES;
+        input.customPrimitiveArray.aabbBuffers = &d_geom;
+        input.customPrimitiveArray.numPrimitives = static_cast<unsigned int>(mesh.num_vertices);
+        input.customPrimitiveArray.strideInBytes = sizeof(OptixAabb);
+        input.customPrimitiveArray.flags = &geom_flags;
+        input.customPrimitiveArray.numSbtRecords = 1;
+    } else {
+        input.type = OPTIX_BUILD_INPUT_TYPE_TRIANGLES;
+        input.triangleArray.vertexFormat = OPTIX_VERTEX_FORMAT_FLOAT3;
+        input.triangleArray.vertexStrideInBytes = 3 * sizeof(float);
+        input.triangleArray.numVertices = static_cast<unsigned int>(mesh.num_vertices);
+        input.triangleArray.vertexBuffers = &d_geom;
+        input.triangleArray.indexFormat = OPTIX_INDICES_FORMAT_UNSIGNED_INT3;
+        input.triangleArray.indexStrideInBytes = 3 * sizeof(int32_t);
+        input.triangleArray.numIndexTriplets = static_cast<unsigned int>(mesh.num_faces);
+        input.triangleArray.indexBuffer = dptr(built->kept_faces);
+        input.triangleArray.flags = &geom_flags;
+        input.triangleArray.numSbtRecords = 1;
+    }
 
     OptixAccelBuildOptions opts = {};
     opts.buildFlags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE;
@@ -494,25 +552,20 @@ ffi::Error accel_build(Runtime* rt, cudaStream_t stream, const Mesh& mesh, bool 
     return ffi::Error::Success();
 }
 
-// XLA FFI handler: builds a GAS, or refits an updatable GAS when token_in > 0 matches
-// topology (proven certifies Python's scene was unedited, skipping GPU face comparison).
-ffi::Error Build(cudaStream_t stream, ffi::Buffer<ffi::S32> token_in, ffi::AnyBuffer vertices,
-                 ffi::Buffer<ffi::S32> faces, ffi::ResultBuffer<ffi::S32> token_out,
-                 int64_t allow_update, int64_t proven) {
-    Runtime* rt = nullptr;
-    TRY(current_runtime(&rt));
-    Mesh mesh;
-    TRY(mesh_of(vertices, faces, &mesh));
+// Shared build/refit path for triangle and custom-AABB GAS entries.
+ffi::Error build_gas(Runtime* rt, cudaStream_t stream, const Mesh& mesh, const int32_t* token_in,
+                     int32_t* token_out, bool allow_update, bool proven) {
     int32_t token = 0;
-    TRY(read_i32(stream, token_in.typed_data(), &token));
+    TRY(read_i32(stream, token_in, &token));
 
     Cache::Entries dropped;  // destroyed after rt->mu releases
     std::shared_ptr<Gas> gas;
     std::scoped_lock lock(rt->mu);
     if (token > 0) gas = cache.find(rt, token, mesh);
     if (gas && !(gas->updatable && gas->fits(mesh))) gas = nullptr;
-    const bool compare = gas && (!proven || gas->claimed) && !cache.same_faces(*gas, mesh);
-    if (!gas && token != 0) gas = cache.find(rt, 0, mesh, /*refittable=*/true);
+    const bool compare =
+        !mesh.aabb && gas && (!proven || gas->claimed) && !cache.same_faces(*gas, mesh);
+    if (!gas && token != 0 && !mesh.aabb) gas = cache.find(rt, 0, mesh, /*refittable=*/true);
     if (gas) {
         bool differ = false;
         TRY(accel_build(rt, stream, mesh, true, &gas, compare ? &differ : nullptr));
@@ -524,21 +577,83 @@ ffi::Error Build(cudaStream_t stream, ffi::Buffer<ffi::S32> token_in, ffi::AnyBu
     }
     if (!gas) {
         if (token != 0) ++cache.rebuilds;
-        TRY(accel_build(rt, stream, mesh, allow_update != 0, &gas));
+        TRY(accel_build(rt, stream, mesh, allow_update, &gas));
     }
     gas->claimed = false;
     token = cache.put(gas, 0, mesh, &dropped);
     // CUDA stages pageable host sources before returning, so &token is safe here.
-    return status(cudaMemcpyAsync(token_out->typed_data(), &token, sizeof(token),
-                                  cudaMemcpyHostToDevice, stream));
+    return status(
+        cudaMemcpyAsync(token_out, &token, sizeof(token), cudaMemcpyHostToDevice, stream));
 }
 
-// XLA FFI handler: traces rays against the scene GAS. Writes PRED (any_hit) or S32
-// (closest face index, -1 on miss). Trusts a cached GAS via (cheapest first):
-//   1. Leased (vertices, faces) pointer match (zero host-device sync).
-//   2. Token match with Python proven flag (unedited scene minted in same trace).
-//   3. Token match confirmed by GPU bitwise comparison (kernels.cu:prepare).
-// Otherwise rebuilds transparently.
+// Shared cache lookup and transparent rebuild path for trace handlers. Caller holds lock
+// on rt->mu and keeps dropped/gas alive until lock releases.
+ffi::Error resolve_gas(Runtime* rt, cudaStream_t stream, const Mesh& mesh, const int32_t* token_in,
+                       bool proven, std::unique_lock<std::mutex>& lock, Cache::Entries* dropped,
+                       std::shared_ptr<Gas>* out) {
+    auto gas = cache.find(rt, 0, mesh);
+    if (!gas) {
+        int32_t token = 0;
+        // Release rt->mu while blocking on the stream so other handlers can proceed.
+        lock.unlock();
+        TRY(read_i32(stream, token_in, &token));
+        lock.lock();
+        if (token > 0) gas = cache.find(rt, token, mesh);
+        // A proven scene's token is only taken if not merely provisionally claimed.
+        const bool taken = gas && !(proven && gas->claimed);
+        if (gas && !gas->fits(mesh)) gas = nullptr;
+        if (gas && (!proven || gas->claimed)) {
+            bool differs = false;
+            const Words face_cmp = mesh.aabb ? Words::skip : Words::compare;
+            TRY(prepare(rt, stream, mesh, *gas, Words::compare, face_cmp, &differs));
+            if (differs) gas = nullptr;
+        }
+        if (gas) {
+            gas->claimed = gas->claimed && !proven;
+            cache.put(gas, gas->token, mesh, dropped);
+        } else {
+            ++cache.rebuilds;
+            TRY(accel_build(rt, stream, mesh, false, &gas));
+            if (token > 0 && !taken) {
+                gas->claimed = !proven;
+                cache.put(gas, token, mesh, dropped);
+            } else if (cache.leased(rt, mesh)) {
+                cache.put(gas, 0, mesh, dropped);
+            }
+        }
+    }
+    *out = std::move(gas);
+    return ffi::Error::Success();
+}
+
+// XLA FFI handler: builds a triangle GAS, or refits an updatable GAS when token_in > 0.
+ffi::Error Build(cudaStream_t stream, ffi::Buffer<ffi::S32> token_in, ffi::AnyBuffer vertices,
+                 ffi::Buffer<ffi::S32> faces, ffi::ResultBuffer<ffi::S32> token_out,
+                 int64_t allow_update, int64_t proven) {
+    Runtime* rt = nullptr;
+    TRY(current_runtime(&rt));
+    Mesh mesh;
+    TRY(mesh_of(vertices, faces, &mesh));
+    return build_gas(rt, stream, mesh, token_in.typed_data(), token_out->typed_data(),
+                     allow_update != 0, proven != 0);
+}
+
+// XLA FFI handler: builds a custom-AABB GAS, or refits an updatable GAS when token_in > 0.
+ffi::Error BuildAabbs(cudaStream_t stream, ffi::Buffer<ffi::S32> token_in, ffi::AnyBuffer aabbs,
+                      ffi::ResultBuffer<ffi::S32> token_out, int64_t allow_update, int64_t proven) {
+    Mesh mesh;
+    TRY(aabbs_of(aabbs, &mesh));
+    if (mesh.num_vertices == 0) {
+        return status(cudaMemsetAsync(token_out->typed_data(), 0, sizeof(int32_t), stream));
+    }
+    Runtime* rt = nullptr;
+    TRY(current_runtime(&rt));
+    return build_gas(rt, stream, mesh, token_in.typed_data(), token_out->typed_data(),
+                     allow_update != 0, proven != 0);
+}
+
+// XLA FFI handler: traces rays against a triangle GAS. Writes PRED (any_hit) or S32
+// (closest face index, -1 on miss).
 ffi::Error Trace(cudaStream_t stream, ffi::Buffer<ffi::S32> token_in, ffi::AnyBuffer vertices,
                  ffi::Buffer<ffi::S32> faces, ffi::Buffer<ffi::F32> origins,
                  ffi::Buffer<ffi::F32> directions, ffi::Result<ffi::AnyBuffer> out, double tmin,
@@ -554,36 +669,7 @@ ffi::Error Trace(cudaStream_t stream, ffi::Buffer<ffi::S32> token_in, ffi::AnyBu
     Cache::Entries dropped;
     std::shared_ptr<Gas> gas;
     std::unique_lock<std::mutex> lock(rt->mu);
-    gas = cache.find(rt, 0, mesh);
-    if (!gas) {
-        int32_t token = 0;
-        // Release rt->mu while blocking on the stream so other handlers can proceed.
-        lock.unlock();
-        TRY(read_i32(stream, token_in.typed_data(), &token));
-        lock.lock();
-        if (token > 0) gas = cache.find(rt, token, mesh);
-        // A proven scene's token is only taken if not merely provisionally claimed.
-        const bool taken = gas && !(proven && gas->claimed);
-        if (gas && !gas->fits(mesh)) gas = nullptr;
-        if (gas && (!proven || gas->claimed)) {
-            bool differs = false;
-            TRY(prepare(rt, stream, mesh, *gas, Words::compare, Words::compare, &differs));
-            if (differs) gas = nullptr;
-        }
-        if (gas) {
-            gas->claimed = gas->claimed && !proven;
-            cache.put(gas, gas->token, mesh, &dropped);
-        } else {
-            ++cache.rebuilds;
-            TRY(accel_build(rt, stream, mesh, false, &gas));
-            if (token > 0 && !taken) {
-                gas->claimed = !proven;
-                cache.put(gas, token, mesh, &dropped);
-            } else if (cache.both_leased(rt, mesh)) {
-                cache.put(gas, 0, mesh, &dropped);
-            }
-        }
-    }
+    TRY(resolve_gas(rt, stream, mesh, token_in.typed_data(), proven != 0, lock, &dropped, &gas));
 
     LaunchParams params = {};
     params.handle = gas->handle;
@@ -606,12 +692,66 @@ ffi::Error Trace(cudaStream_t stream, ffi::Buffer<ffi::S32> token_in, ffi::AnyBu
     });
 }
 
+// XLA FFI handler: collects all overlapping AABB indices (up to max_hits) and true overlap
+// counts per query. Empty directions selects point-in-AABB mode; otherwise ray-segment mode.
+ffi::Error TraceAabbs(cudaStream_t stream, ffi::Buffer<ffi::S32> token_in, ffi::AnyBuffer aabbs,
+                      ffi::Buffer<ffi::F32> origins, ffi::Buffer<ffi::F32> directions,
+                      ffi::ResultBuffer<ffi::S32> indices, ffi::ResultBuffer<ffi::S32> counts,
+                      double tmin, double tmax, int64_t proven) {
+    const auto num_rays = static_cast<unsigned int>(counts->element_count());
+    if (num_rays == 0) return ffi::Error::Success();
+    Mesh mesh;
+    TRY(aabbs_of(aabbs, &mesh));
+    if (mesh.num_vertices == 0) {
+        if (indices->element_count() > 0) {
+            TRY(cudaMemsetAsync(indices->typed_data(), 0xFF,
+                                indices->element_count() * sizeof(int32_t), stream));
+        }
+        return status(cudaMemsetAsync(counts->typed_data(), 0, num_rays * sizeof(int32_t), stream));
+    }
+    Runtime* rt = nullptr;
+    TRY(current_runtime(&rt));
+
+    Cache::Entries dropped;
+    std::shared_ptr<Gas> gas;
+    std::unique_lock<std::mutex> lock(rt->mu);
+    TRY(resolve_gas(rt, stream, mesh, token_in.typed_data(), proven != 0, lock, &dropped, &gas));
+
+    const auto max_hits = static_cast<uint32_t>(indices->element_count() / num_rays);
+    LaunchParams params = {};
+    params.handle = gas->handle;
+    params.origins = reinterpret_cast<const float3*>(origins.typed_data());
+    params.directions = directions.element_count() > 0
+                            ? reinterpret_cast<const float3*>(directions.typed_data())
+                            : nullptr;
+    params.aabbs = static_cast<const OptixAabb*>(gas->kept_vertices);
+    params.all_indices = max_hits > 0 ? indices->typed_data() : nullptr;
+    params.hit_counts = counts->typed_data();
+    params.tmin = static_cast<float>(tmin);
+    params.tmax = static_cast<float>(tmax);
+    params.max_hits = max_hits;
+    return rt->enqueue(stream, [&] {
+        TRY(cudaMemcpyAsync(rt->params, &params, sizeof(params), cudaMemcpyHostToDevice, stream));
+        return status(optixLaunch(rt->pipeline, stream, dptr(rt->params), sizeof(params),
+                                  &rt->aabb_sbt, num_rays, 1, 1));
+    });
+}
+
 XLA_FFI_DEFINE_HANDLER(kBuild, Build,
                        ffi::Ffi::Bind()
                            .Ctx<ffi::PlatformStream<cudaStream_t>>()
                            .Arg<ffi::Buffer<ffi::S32>>()
                            .Arg<ffi::AnyBuffer>()
                            .Arg<ffi::Buffer<ffi::S32>>()
+                           .Ret<ffi::Buffer<ffi::S32>>()
+                           .Attr<int64_t>("allow_update")
+                           .Attr<int64_t>("proven"));
+
+XLA_FFI_DEFINE_HANDLER(kBuildAabbs, BuildAabbs,
+                       ffi::Ffi::Bind()
+                           .Ctx<ffi::PlatformStream<cudaStream_t>>()
+                           .Arg<ffi::Buffer<ffi::S32>>()
+                           .Arg<ffi::AnyBuffer>()
                            .Ret<ffi::Buffer<ffi::S32>>()
                            .Attr<int64_t>("allow_update")
                            .Attr<int64_t>("proven"));
@@ -630,6 +770,19 @@ XLA_FFI_DEFINE_HANDLER(kTrace, Trace,
                            .Attr<int64_t>("ray_flags")
                            .Attr<int64_t>("proven"));
 
+XLA_FFI_DEFINE_HANDLER(kTraceAabbs, TraceAabbs,
+                       ffi::Ffi::Bind()
+                           .Ctx<ffi::PlatformStream<cudaStream_t>>()
+                           .Arg<ffi::Buffer<ffi::S32>>()
+                           .Arg<ffi::AnyBuffer>()
+                           .Arg<ffi::Buffer<ffi::F32>>()
+                           .Arg<ffi::Buffer<ffi::F32>>()
+                           .Ret<ffi::Buffer<ffi::S32>>()
+                           .Ret<ffi::Buffer<ffi::S32>>()
+                           .Attr<double>("tmin")
+                           .Attr<double>("tmax")
+                           .Attr<int64_t>("proven"));
+
 }  // namespace
 }  // namespace opteax
 
@@ -639,7 +792,9 @@ NB_MODULE(_optix_ffi, m) {
     m.def("handlers", [] {
         nb::dict h;
         h["build"] = nb::capsule(reinterpret_cast<void*>(kBuild));
+        h["build_aabbs"] = nb::capsule(reinterpret_cast<void*>(kBuildAabbs));
         h["trace"] = nb::capsule(reinterpret_cast<void*>(kTrace));
+        h["trace_aabbs"] = nb::capsule(reinterpret_cast<void*>(kTraceAabbs));
         return h;
     });
     m.def("lease", [at](int dev, uintptr_t addr) {

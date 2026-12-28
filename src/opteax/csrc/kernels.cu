@@ -46,3 +46,34 @@ extern "C" __global__ void prepare(const void* vertices, const int* faces, float
     // and aligned 32-bit global stores are atomic in CUDA, so no atomicOr is needed.
     if (raise) *flag = 1;
 }
+
+// Narrow one float64 or float32 AABB bound to float32 using directed rounding (rd for mins,
+// ru for maxes) so float32 OptixAabb boxes are a conservative superset of float64 boxes.
+static __forceinline__ __device__ float aabb_bound(const void* aabbs, unsigned int idx,
+                                                   unsigned int wide, bool upper) {
+    if (!wide) return static_cast<const float*>(aabbs)[idx];
+    const double raw = static_cast<const double*>(aabbs)[idx];
+    return upper ? __double2float_ru(raw) : __double2float_rd(raw);
+}
+
+// Fills or bitwise-compares a custom-AABB GAS's private float32 OptixAabb buffer.
+// Zero-volume point boxes (min == max on all 3 axes) are widened by 1 ULP in maxX so
+// OptiX's BVH builder does not discard them as degenerate primitives.
+extern "C" __global__ void prepare_aabbs(const void* aabbs, float* kept_aabbs, int* flag,
+                                         unsigned int words, unsigned int wide,
+                                         unsigned int compare) {
+    const unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= words) return;
+    const unsigned int lane = idx % 6u;
+    float value = aabb_bound(aabbs, idx, wide, lane >= 3u);
+    if (lane == 3u && value == aabb_bound(aabbs, idx - 3u, wide, false) &&
+        aabb_bound(aabbs, idx - 2u, wide, false) == aabb_bound(aabbs, idx + 1u, wide, true) &&
+        aabb_bound(aabbs, idx - 1u, wide, false) == aabb_bound(aabbs, idx + 2u, wide, true)) {
+        value = nextafterf(value, __int_as_float(0x7f800000));
+    }
+    if (!compare) {
+        kept_aabbs[idx] = value;
+    } else if (__float_as_uint(value) != __float_as_uint(kept_aabbs[idx])) {
+        *flag = 1;
+    }
+}
