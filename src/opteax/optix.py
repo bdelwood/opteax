@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import atexit
 import dataclasses
-import math
 import weakref
 from collections.abc import Callable, Sequence
 from functools import cache
@@ -30,11 +29,15 @@ rebuild_count = _optix_ffi.rebuild_count
 
 OPTIX_RAY_FLAG_CULL_BACK_FACING_TRIANGLES = 1 << 4  # optix_types.h
 
-handlers: dict[str, object] = _optix_ffi.handlers()
-jax.ffi.register_ffi_target("opteax_build", handlers["build"], platform="CUDA")
-jax.ffi.register_ffi_target("opteax_build_aabbs", handlers["build_aabbs"], platform="CUDA")
-jax.ffi.register_ffi_target("opteax_trace", handlers["trace"], platform="CUDA")
-jax.ffi.register_ffi_target("opteax_trace_aabbs", handlers["trace_aabbs"], platform="CUDA")
+
+def register_targets() -> None:
+    """Register OptiX XLA FFI targets on the CUDA platform."""
+    handlers: dict[str, object] = _optix_ffi.handlers()
+    for name, handler in handlers.items():
+        jax.ffi.register_ffi_target(f"opteax_{name}", handler, platform="CUDA")
+
+
+register_targets()
 # Free cached BVHs and OptiX contexts while CUDA is still active.
 atexit.register(_optix_ffi.shutdown)
 
@@ -115,10 +118,9 @@ def mint(
     lease(vertices)
     if faces is not None:
         lease(faces)
-    target = "opteax_build_aabbs" if faces is None else "opteax_build"
     # Sequential vmap gives each scene in a batch its own BVH and token.
     call = jax.ffi.ffi_call(
-        target,
+        "opteax_build",
         jax.ShapeDtypeStruct((1,), jnp.int32),
         has_side_effect=True,
         vmap_method="sequential",
@@ -177,7 +179,8 @@ def release(scene: Scene) -> bool:
     f_key = None if scene.faces is None else address(scene.faces)
     v_ptr, f_ptr = (v_key[1] if v_key else 0), (f_key[1] if f_key else 0)
     # A vmapped batch of scenes stores one token per slice.
-    return any(_optix_ffi.release(tok, v_ptr, f_ptr) for tok in scene.token_id.ravel().tolist())
+    released = [_optix_ffi.release(tok, v_ptr, f_ptr) for tok in scene.token_id.ravel().tolist()]
+    return any(released)
 
 
 @jax.tree_util.register_dataclass
@@ -195,40 +198,51 @@ class Hit:
 
 @cache
 def make_query(
-    dtype: DTypeLike, tmin: float, tmax: float, ray_flags: int, proven: bool
-) -> Callable[..., jax.Array]:
-    """Build a vmappable FFI ray query (bool for occlusion, int32 for closest face)."""
+    dtype: DTypeLike,
+    tmin: float,
+    tmax: float,
+    ray_flags: int,
+    proven: bool,
+    max_hits: int | None = None,
+) -> Callable[..., tuple[jax.Array, ...]]:
+    """Trace a shared scene once per ray grid, or one scene at a time."""
 
     @jax.custom_batching.custom_vmap
-    def query(*operands: jax.Array) -> jax.Array:
-        *mesh, origins, directions = operands
-        batch_shape = origins.shape[:-1]
-        num_rays = math.prod(batch_shape)
-        hits = jax.ffi.ffi_call("opteax_trace", jax.ShapeDtypeStruct((num_rays,), dtype))(
-            *mesh,
-            origins.reshape((num_rays, 3)),
-            directions.reshape((num_rays, 3)),
-            tmin=tmin,
-            tmax=tmax,
-            ray_flags=ray_flags,
-            proven=int(proven),
+    def query(*operands: jax.Array) -> tuple[jax.Array, ...]:
+        token, geometry, *faces, origins, directions = operands
+        shape = origins.shape[:-1]
+        outputs = (jax.ShapeDtypeStruct(shape, dtype),)
+        if max_hits is not None:
+            outputs = (jax.ShapeDtypeStruct((*shape, max_hits), jnp.int32), *outputs)
+        trace = jax.ffi.ffi_call("opteax_trace", outputs)
+        return tuple(
+            trace(
+                token,
+                geometry,
+                origins,
+                directions,
+                *faces,
+                tmin=tmin,
+                tmax=tmax,
+                ray_flags=ray_flags,
+                proven=int(proven),
+            )
         )
-        return hits.reshape(batch_shape)
 
     @query.def_vmap
     def query_vmap(
         axis_size: int, in_batched: Sequence[bool], *operands: jax.Array
-    ) -> tuple[jax.Array, bool]:
-        def bcast(x: jax.Array, flag: bool) -> jax.Array:
-            return x if flag else jnp.broadcast_to(x, (axis_size, *x.shape))
+    ) -> tuple[tuple[jax.Array, ...], tuple[bool, ...]]:
+        def broadcast(x: jax.Array, mapped: bool) -> jax.Array:
+            return x if mapped else jnp.broadcast_to(x, (axis_size, *x.shape))
 
-        if not any(in_batched[:3]):
-            # One scene with batched rays: fold the batch axis into the ray grid.
-            rays = (bcast(x, f) for x, f in zip(operands[3:], in_batched[3:]))
-            return query(*operands[:3], *rays), True
-        # Batched scenes trace one slice at a time; a minted proof still holds per slice.
-        batched = tuple(bcast(x, f) for x, f in zip(operands, in_batched))
-        return jax.lax.map(lambda args: query(*args), batched), True
+        if any(in_batched[:-2]):
+            batched = tuple(broadcast(x, f) for x, f in zip(operands, in_batched))
+            result = jax.lax.map(lambda args: query(*args), batched)
+        else:
+            rays = (broadcast(x, f) for x, f in zip(operands[-2:], in_batched[-2:]))
+            result = query(*operands[:-2], *rays)
+        return result, (True,) * len(result)
 
     return query
 
@@ -260,7 +274,7 @@ def run_query(
     query = make_query(dtype, float(tmin), float(tmax), ray_flags, unedited(scene))
     # Pass vertices in their native dtype; C++ narrows them only on build/compare.
     rays = (orig.astype(jnp.float32), direc.astype(jnp.float32))
-    return query(*jax.lax.stop_gradient((scene.token_id, scene.vertices, scene.faces, *rays)))
+    return query(*jax.lax.stop_gradient((scene.token_id, scene.vertices, scene.faces, *rays)))[0]
 
 
 def closest_hit_index(
@@ -368,50 +382,6 @@ def intersect(
     )
 
 
-@cache
-def make_all_hits(
-    max_hits: int, tmin: float, tmax: float, proven: bool
-) -> Callable[..., tuple[jax.Array, jax.Array]]:
-    """Build a vmappable FFI all-hits AABB query returning (indices, counts)."""
-
-    @jax.custom_batching.custom_vmap
-    def query(*operands: jax.Array) -> tuple[jax.Array, jax.Array]:
-        token_id, aabbs, origins, directions = operands
-        batch_shape = origins.shape[:-1]
-        num_rays = math.prod(batch_shape)
-        out_types = (
-            jax.ShapeDtypeStruct((num_rays, max_hits), jnp.int32),
-            jax.ShapeDtypeStruct((num_rays,), jnp.int32),
-        )
-        dirs = directions.reshape((num_rays, 3)) if directions.size else directions
-        indices, counts = jax.ffi.ffi_call("opteax_trace_aabbs", out_types)(
-            token_id,
-            aabbs,
-            origins.reshape((num_rays, 3)),
-            dirs,
-            tmin=tmin,
-            tmax=tmax,
-            proven=int(proven),
-        )
-        return indices.reshape((*batch_shape, max_hits)), counts.reshape(batch_shape)
-
-    @query.def_vmap
-    def query_vmap(
-        axis_size: int, in_batched: Sequence[bool], *operands: jax.Array
-    ) -> tuple[tuple[jax.Array, jax.Array], tuple[bool, bool]]:
-        def bcast(x: jax.Array, flag: bool) -> jax.Array:
-            return x if flag else jnp.broadcast_to(x, (axis_size, *x.shape))
-
-        if not any(in_batched[:2]):
-            orig = bcast(operands[2], in_batched[2])
-            dirs = bcast(operands[3], in_batched[3]) if operands[3].size else operands[3]
-            return query(*operands[:2], orig, dirs), (True, True)
-        batched = tuple(bcast(x, f) for x, f in zip(operands, in_batched))
-        return jax.lax.map(lambda args: query(*args), batched), (True, True)
-
-    return query
-
-
 def all_hits(
     scene: Scene,
     origins: jax.Array,
@@ -424,9 +394,11 @@ def all_hits(
 ) -> tuple[jax.Array, jax.Array]:
     """Return ``(indices, counts)`` of all AABBs overlapping each point or ray segment.
 
-    Pass ``directions=None`` for point-in-AABB queries, or ``directions`` for ray segments
-    in ``[tmin, tmax]``. Unused slots are ``-1``; ``counts`` reports the true total overlap
-    count even on overflow (``counts > max_hits``).
+    Omit directions for points. Rays use float32 slab tests in [tmin, tmax].
+    Boxes round outward and point boxes widen by one float32 step along x.
+    With exact=True, point queries recheck stored candidates at input precision.
+    Unused slots are -1. On overflow, counts give the unfiltered candidate
+    totals; retry with that capacity to recover all matches.
     """
     if scene.faces is not None:
         msg = "all_hits requires an AABB Scene (built with faces=None)"
@@ -445,22 +417,16 @@ def all_hits(
         orig, direc = prepare_rays(origins, directions)
         t_lo, t_hi = float(tmin), float(tmax)
 
-    query = make_all_hits(max_hits, t_lo, t_hi, unedited(scene))
+    query = make_query(jnp.int32, t_lo, t_hi, 0, unedited(scene), max_hits)
     indices, counts = query(
         *jax.lax.stop_gradient(
             (scene.token_id, scene.vertices, orig.astype(jnp.float32), direc.astype(jnp.float32))
         )
     )
-    if (
-        directions is None
-        and exact
-        and max_hits > 0
-        and scene.vertices.shape[0] > 0
-        and jnp.result_type(scene.vertices.dtype, orig.dtype) == jnp.float64
-    ):
+    if directions is None and exact and max_hits and scene.vertices.shape[0]:
         valid = indices >= 0
-        boxes = scene.vertices.astype(jnp.float64)[jnp.where(valid, indices, 0)]
-        p = orig.astype(jnp.float64)[..., None, :]
+        boxes = scene.vertices[jnp.where(valid, indices, 0)]
+        p = orig[..., None, :]
         inside = valid & jnp.all((p >= boxes[..., :3]) & (p <= boxes[..., 3:]), axis=-1)
         kept = jnp.where(inside, indices, jnp.int32(-1))
         indices = jnp.take_along_axis(kept, jnp.argsort(~inside, axis=-1), axis=-1)

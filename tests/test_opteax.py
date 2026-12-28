@@ -387,6 +387,12 @@ def test_all_hits_point_ray_and_overflow(dtype):
     ]
     check_hits(*jax.jit(lambda s, p: opteax.all_hits(s, p, max_hits=64))(sc, jnp.asarray(pts)), exp)
 
+    # OptiX widens point boxes by one float32 step; exact queries exclude the extra width.
+    outside = jnp.array([[np.nextafter(np.float32(0.25), np.float32(1)), -0.5, 0.75]], dtype)
+    point = opteax.build(sc.vertices[:1])
+    eq(opteax.all_hits(point, outside)[1], [0])
+    eq(opteax.all_hits(point, outside, max_hits=0)[1], [1])
+
     # Overflow reports true count (> max_hits) without silent truncation, including max_hits=0.
     nested = opteax.build(
         jnp.asarray(
@@ -409,6 +415,11 @@ def test_all_hits_point_ray_and_overflow(dtype):
         bp = jnp.array([[a, a, a], [b, b, b], [a - 1e-12, a, a], [b + 1e-12, b, b]], jnp.float64)
         eq(opteax.all_hits(f64_sc, bp, max_hits=4, exact=False)[1], [1, 1, 1, 1])
         check_hits(*opteax.all_hits(f64_sc, bp, max_hits=4, exact=True), [{0}, {0}, set(), set()])
+        # Rounded candidates can displace a real hit. Retry before using the filtered count.
+        adjacent = opteax.build(jnp.array([[a, a, a, b, b, b], [b, a, a, b, b, b]]))
+        _, count = opteax.all_hits(adjacent, bp[:1], max_hits=1)
+        eq(count, [2])
+        check_hits(*opteax.all_hits(adjacent, bp[:1], max_hits=int(count[0])), [{0}])
         # Ray-segment all_hits: oblique, axis-aligned (zero components), zero-dir, and [tmin, tmax].
         r_boxes = np.array([[1, -0.5, -0.5, 2, 0.5, 0.5], [4, -0.5, -0.5, 5, 0.5, 0.5]], np.float32)
         r_sc = opteax.build(jnp.asarray(r_boxes))
@@ -451,6 +462,10 @@ def test_all_hits_refit_vmap_and_lifecycle():
         jax.jit(jax.vmap(lambda b: opteax.all_hits(opteax.build(b), pts, max_hits=4)[1]))(batched),
         [[1, 1], [0, 0], [0, 0]],
     )
+
+    scenes = jax.vmap(opteax.build)(batched)
+    assert opteax.release(scenes)
+    assert not opteax.release(scenes)
 
     # Multi-step jitted refit (0 rebuilds), leaf edit detection, release, and triangle coexistence.
     refit_jit, before, cur = jax.jit(opteax.refit), opteax.rebuild_count(), sc

@@ -13,6 +13,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -245,40 +246,29 @@ struct Mesh {
     const int32_t* faces = nullptr;  // (F, 3) face indices, nullptr when aabb is true
     bool wide = false;
     bool aabb = false;
-    int64_t num_vertices = 0;  // V for triangles, N for aabbs
-    int64_t num_faces = 0;     // F for triangles, 0 for aabbs
+    size_t num_vertices = 0;  // V for triangles, N for aabbs
+    size_t num_faces = 0;     // F for triangles, 0 for aabbs
 };
 
-ffi::Error mesh_of(ffi::AnyBuffer& vertices, ffi::Buffer<ffi::S32>& faces, Mesh* mesh) {
-    if (vertices.element_type() != ffi::F32 && vertices.element_type() != ffi::F64) {
-        return ffi::Error::InvalidArgument("opteax vertices must be float32 or float64");
-    }
-    mesh->vertices = vertices.untyped_data();
-    mesh->faces = faces.typed_data();
-    mesh->wide = vertices.element_type() == ffi::F64;
-    mesh->num_vertices = static_cast<int64_t>(vertices.element_count() / 3);
-    mesh->num_faces = static_cast<int64_t>(faces.element_count() / 3);
-    // kernels.cu:prepare indexes words in 32-bit unsigned int.
-    if (mesh->num_vertices < 3 || mesh->num_faces < 1 ||
-        std::max(mesh->num_vertices, mesh->num_faces) >= (int64_t{1} << 32) / 3) {
-        return ffi::Error::InvalidArgument(
-            "opteax needs at least 3 vertices and 1 face, and fewer than 2^32 / 3 of each");
-    }
-    return ffi::Error::Success();
-}
+using Faces = std::optional<ffi::Buffer<ffi::S32>>;
 
-ffi::Error aabbs_of(ffi::AnyBuffer& aabbs, Mesh* mesh) {
-    if (aabbs.element_type() != ffi::F32 && aabbs.element_type() != ffi::F64) {
-        return ffi::Error::InvalidArgument("opteax aabbs must be float32 or float64");
+ffi::Error mesh_of(ffi::AnyBuffer geometry, const Faces& faces, Mesh* mesh) {
+    if (geometry.element_type() != ffi::F32 && geometry.element_type() != ffi::F64) {
+        return ffi::Error::InvalidArgument("opteax geometry must be float32 or float64");
     }
-    mesh->vertices = aabbs.untyped_data();
-    mesh->wide = aabbs.element_type() == ffi::F64;
-    mesh->aabb = true;
-    mesh->num_vertices = static_cast<int64_t>(aabbs.element_count() / 6);
-    // kernels.cu:prepare_aabbs indexes words in 32-bit unsigned int.
-    if (mesh->num_vertices >= (int64_t{1} << 32) / 6) {
-        return ffi::Error::InvalidArgument("opteax supports fewer than 2^32 / 6 AABBs");
+    mesh->vertices = geometry.untyped_data();
+    mesh->wide = geometry.element_type() == ffi::F64;
+    mesh->aabb = !faces;
+    mesh->num_vertices = geometry.element_count() / (faces ? 3 : 6);
+    if (faces) {
+        mesh->faces = faces->typed_data();
+        mesh->num_faces = faces->element_count() / 3;
+        if (mesh->num_vertices < 3 || !mesh->num_faces)
+            return ffi::Error::InvalidArgument("opteax needs at least 3 vertices and 1 face");
     }
+    // The preparation kernels index individual words with uint32_t.
+    if (geometry.element_count() > UINT32_MAX || (faces && faces->element_count() > UINT32_MAX))
+        return ffi::Error::InvalidArgument("opteax geometry exceeds 32-bit indexing");
     return ffi::Error::Success();
 }
 
@@ -294,8 +284,8 @@ struct Gas {
     size_t bytes = 0;
     void* kept_vertices = nullptr;  // float3 vertices or OptixAabb array when aabb is true
     void* kept_faces = nullptr;
-    int64_t num_vertices = 0;
-    int64_t num_faces = 0;
+    size_t num_vertices = 0;
+    size_t num_faces = 0;
     bool aabb = false;
     bool updatable = false;
     // True when an unproven scene rebuilt under an evicted token; callers must verify
@@ -429,15 +419,18 @@ ffi::Error prepare(Runtime* rt, cudaStream_t stream, const Mesh& mesh, const Gas
     const unsigned int block = 256;
     const unsigned int wide = mesh.wide;
     const unsigned int cmp_v = vertices == Words::compare;
+    const auto launch = [&](CUfunction kernel, unsigned int words, const void** args) {
+        const unsigned int blocks = 1 + (words - 1) / block;
+        return rt->enqueue(stream, [&] {
+            if (flagged != nullptr) TRY(cudaMemsetAsync(rt->flag, 0, sizeof(int32_t), stream));
+            return status(cuLaunchKernel(kernel, blocks, 1, 1, block, 1, 1, 0, stream,
+                                         const_cast<void**>(args), nullptr));
+        });
+    };
     if (mesh.aabb) {
         const auto words = static_cast<unsigned int>(6 * mesh.num_vertices);
         const void* args[] = {&mesh.vertices, &gas.kept_vertices, &rt->flag, &words, &wide, &cmp_v};
-        const unsigned int blocks = (words + block - 1) / block;
-        TRY(rt->enqueue(stream, [&] {
-            if (flagged != nullptr) TRY(cudaMemsetAsync(rt->flag, 0, sizeof(int32_t), stream));
-            return status(cuLaunchKernel(rt->prepare_aabbs, blocks, 1, 1, block, 1, 1, 0, stream,
-                                         const_cast<void**>(args), nullptr));
-        }));
+        TRY(launch(rt->prepare_aabbs, words, args));
     } else {
         const auto v_words =
             static_cast<unsigned int>(vertices == Words::skip ? 0 : 3 * mesh.num_vertices);
@@ -447,12 +440,7 @@ ffi::Error prepare(Runtime* rt, cudaStream_t stream, const Mesh& mesh, const Gas
         const void* args[] = {&mesh.vertices, &mesh.faces, &gas.kept_vertices, &gas.kept_faces,
                               &rt->flag,      &v_words,    &f_words,           &wide,
                               &cmp_v,         &cmp_f};
-        const unsigned int blocks = (std::max(v_words, f_words) + block - 1) / block;
-        TRY(rt->enqueue(stream, [&] {
-            if (flagged != nullptr) TRY(cudaMemsetAsync(rt->flag, 0, sizeof(int32_t), stream));
-            return status(cuLaunchKernel(rt->prepare, blocks, 1, 1, block, 1, 1, 0, stream,
-                                         const_cast<void**>(args), nullptr));
-        }));
+        TRY(launch(rt->prepare, std::max(v_words, f_words), args));
     }
     if (flagged == nullptr) return ffi::Error::Success();
     int32_t flag = 0;
@@ -486,7 +474,7 @@ ffi::Error accel_build(Runtime* rt, cudaStream_t stream, const Mesh& mesh, bool 
         built->num_vertices = mesh.num_vertices;
         built->num_faces = mesh.num_faces;
         built->updatable = updatable;
-        const size_t geom_floats = (mesh.aabb ? 6 : 3) * static_cast<size_t>(mesh.num_vertices);
+        const size_t geom_floats = (mesh.aabb ? 6 : 3) * mesh.num_vertices;
         TRY(cudaMalloc(&built->kept_vertices, geom_floats * sizeof(float)));
         if (!mesh.aabb) {
             TRY(cudaMalloc(&built->kept_faces, 3 * mesh.num_faces * sizeof(int32_t)));
@@ -626,23 +614,12 @@ ffi::Error resolve_gas(Runtime* rt, cudaStream_t stream, const Mesh& mesh, const
     return ffi::Error::Success();
 }
 
-// XLA FFI handler: builds a triangle GAS, or refits an updatable GAS when token_in > 0.
-ffi::Error Build(cudaStream_t stream, ffi::Buffer<ffi::S32> token_in, ffi::AnyBuffer vertices,
-                 ffi::Buffer<ffi::S32> faces, ffi::ResultBuffer<ffi::S32> token_out,
-                 int64_t allow_update, int64_t proven) {
-    Runtime* rt = nullptr;
-    TRY(current_runtime(&rt));
+// Faces select triangle geometry. An empty box set needs no acceleration structure.
+ffi::Error Build(cudaStream_t stream, ffi::Buffer<ffi::S32> token_in, ffi::AnyBuffer geometry,
+                 Faces faces, ffi::ResultBuffer<ffi::S32> token_out, int64_t allow_update,
+                 int64_t proven) {
     Mesh mesh;
-    TRY(mesh_of(vertices, faces, &mesh));
-    return build_gas(rt, stream, mesh, token_in.typed_data(), token_out->typed_data(),
-                     allow_update != 0, proven != 0);
-}
-
-// XLA FFI handler: builds a custom-AABB GAS, or refits an updatable GAS when token_in > 0.
-ffi::Error BuildAabbs(cudaStream_t stream, ffi::Buffer<ffi::S32> token_in, ffi::AnyBuffer aabbs,
-                      ffi::ResultBuffer<ffi::S32> token_out, int64_t allow_update, int64_t proven) {
-    Mesh mesh;
-    TRY(aabbs_of(aabbs, &mesh));
+    TRY(mesh_of(geometry, faces, &mesh));
     if (mesh.num_vertices == 0) {
         return status(cudaMemsetAsync(token_out->typed_data(), 0, sizeof(int32_t), stream));
     }
@@ -652,88 +629,57 @@ ffi::Error BuildAabbs(cudaStream_t stream, ffi::Buffer<ffi::S32> token_in, ffi::
                      allow_update != 0, proven != 0);
 }
 
-// XLA FFI handler: traces rays against a triangle GAS. Writes PRED (any_hit) or S32
-// (closest face index, -1 on miss).
-ffi::Error Trace(cudaStream_t stream, ffi::Buffer<ffi::S32> token_in, ffi::AnyBuffer vertices,
-                 ffi::Buffer<ffi::S32> faces, ffi::Buffer<ffi::F32> origins,
-                 ffi::Buffer<ffi::F32> directions, ffi::Result<ffi::AnyBuffer> out, double tmin,
-                 double tmax, int64_t ray_flags, int64_t proven) {
-    const auto num_rays = static_cast<unsigned int>(out->element_count());
-    if (num_rays == 0) return ffi::Error::Success();
-    Runtime* rt = nullptr;
-    TRY(current_runtime(&rt));
+ffi::Error Trace(cudaStream_t stream, ffi::Buffer<ffi::S32> token_in, ffi::AnyBuffer geometry,
+                 ffi::Buffer<ffi::F32> origins, ffi::Buffer<ffi::F32> directions, Faces faces,
+                 ffi::Result<ffi::AnyBuffer> out, std::optional<ffi::ResultBuffer<ffi::S32>> counts,
+                 double tmin, double tmax, int64_t ray_flags, int64_t proven) {
+    const auto num_rays = static_cast<unsigned int>(origins.element_count() / 3);
+    if (!num_rays) return ffi::Error::Success();
     Mesh mesh;
-    TRY(mesh_of(vertices, faces, &mesh));
-
-    // Order matters: lock unlocks before transient gas or dropped run ~Gas.
-    Cache::Entries dropped;
-    std::shared_ptr<Gas> gas;
-    std::unique_lock<std::mutex> lock(rt->mu);
-    TRY(resolve_gas(rt, stream, mesh, token_in.typed_data(), proven != 0, lock, &dropped, &gas));
+    TRY(mesh_of(geometry, faces, &mesh));
+    if (mesh.aabb != counts.has_value())
+        return ffi::Error::InvalidArgument("only AABB queries return counts");
 
     LaunchParams params = {};
-    params.handle = gas->handle;
-    params.origins = reinterpret_cast<const float3*>(origins.typed_data());
-    params.directions = reinterpret_cast<const float3*>(directions.typed_data());
-    params.tmin = static_cast<float>(tmin);
-    params.tmax = static_cast<float>(tmax);
     params.ray_flags = static_cast<uint32_t>(ray_flags);
-    if (out->element_type() == ffi::PRED) {
+    if (counts) {
+        params.max_hits = static_cast<uint32_t>(out->element_count() / num_rays);
+        params.all_indices = static_cast<int32_t*>(out->untyped_data());
+        params.hit_counts = (*counts)->typed_data();
+        if (!mesh.num_vertices) {
+            if (params.max_hits)
+                TRY(cudaMemsetAsync(params.all_indices, 0xff, out->size_bytes(), stream));
+            return status(
+                cudaMemsetAsync(params.hit_counts, 0, num_rays * sizeof(int32_t), stream));
+        }
+    } else if (out->element_type() == ffi::PRED) {
         params.hit_any = static_cast<uint8_t*>(out->untyped_data());
         params.ray_flags |=
             OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT;
     } else {
         params.hit_face = static_cast<int32_t*>(out->untyped_data());
     }
-    return rt->enqueue(stream, [&] {
-        TRY(cudaMemcpyAsync(rt->params, &params, sizeof(params), cudaMemcpyHostToDevice, stream));
-        return status(optixLaunch(rt->pipeline, stream, dptr(rt->params), sizeof(params), &rt->sbt,
-                                  num_rays, 1, 1));
-    });
-}
 
-// XLA FFI handler: collects all overlapping AABB indices (up to max_hits) and true overlap
-// counts per query. Empty directions selects point-in-AABB mode; otherwise ray-segment mode.
-ffi::Error TraceAabbs(cudaStream_t stream, ffi::Buffer<ffi::S32> token_in, ffi::AnyBuffer aabbs,
-                      ffi::Buffer<ffi::F32> origins, ffi::Buffer<ffi::F32> directions,
-                      ffi::ResultBuffer<ffi::S32> indices, ffi::ResultBuffer<ffi::S32> counts,
-                      double tmin, double tmax, int64_t proven) {
-    const auto num_rays = static_cast<unsigned int>(counts->element_count());
-    if (num_rays == 0) return ffi::Error::Success();
-    Mesh mesh;
-    TRY(aabbs_of(aabbs, &mesh));
-    if (mesh.num_vertices == 0) {
-        if (indices->element_count() > 0) {
-            TRY(cudaMemsetAsync(indices->typed_data(), 0xFF,
-                                indices->element_count() * sizeof(int32_t), stream));
-        }
-        return status(cudaMemsetAsync(counts->typed_data(), 0, num_rays * sizeof(int32_t), stream));
-    }
     Runtime* rt = nullptr;
     TRY(current_runtime(&rt));
-
+    // Release the lock before destroying any displaced or transient GAS.
     Cache::Entries dropped;
     std::shared_ptr<Gas> gas;
     std::unique_lock<std::mutex> lock(rt->mu);
     TRY(resolve_gas(rt, stream, mesh, token_in.typed_data(), proven != 0, lock, &dropped, &gas));
-
-    const auto max_hits = static_cast<uint32_t>(indices->element_count() / num_rays);
-    LaunchParams params = {};
     params.handle = gas->handle;
     params.origins = reinterpret_cast<const float3*>(origins.typed_data());
-    params.directions = directions.element_count() > 0
-                            ? reinterpret_cast<const float3*>(directions.typed_data())
-                            : nullptr;
-    params.aabbs = static_cast<const OptixAabb*>(gas->kept_vertices);
-    params.all_indices = max_hits > 0 ? indices->typed_data() : nullptr;
-    params.hit_counts = counts->typed_data();
+    if (directions.element_count()) {
+        params.directions = reinterpret_cast<const float3*>(directions.typed_data());
+    }
     params.tmin = static_cast<float>(tmin);
     params.tmax = static_cast<float>(tmax);
-    params.max_hits = max_hits;
+    if (mesh.aabb) params.aabbs = static_cast<const OptixAabb*>(gas->kept_vertices);
+    const auto& sbt = mesh.aabb ? rt->aabb_sbt : rt->sbt;
     return rt->enqueue(stream, [&] {
         TRY(cudaMemcpyAsync(rt->params, &params, sizeof(params), cudaMemcpyHostToDevice, stream));
-        return status(optixLaunch(rt->pipeline, stream, dptr(rt->params), sizeof(params),
-                                  &rt->aabb_sbt, num_rays, 1, 1));
+        return status(optixLaunch(rt->pipeline, stream, dptr(rt->params), sizeof(params), &sbt,
+                                  num_rays, 1, 1));
     });
 }
 
@@ -742,16 +688,7 @@ XLA_FFI_DEFINE_HANDLER(kBuild, Build,
                            .Ctx<ffi::PlatformStream<cudaStream_t>>()
                            .Arg<ffi::Buffer<ffi::S32>>()
                            .Arg<ffi::AnyBuffer>()
-                           .Arg<ffi::Buffer<ffi::S32>>()
-                           .Ret<ffi::Buffer<ffi::S32>>()
-                           .Attr<int64_t>("allow_update")
-                           .Attr<int64_t>("proven"));
-
-XLA_FFI_DEFINE_HANDLER(kBuildAabbs, BuildAabbs,
-                       ffi::Ffi::Bind()
-                           .Ctx<ffi::PlatformStream<cudaStream_t>>()
-                           .Arg<ffi::Buffer<ffi::S32>>()
-                           .Arg<ffi::AnyBuffer>()
+                           .OptionalArg<ffi::Buffer<ffi::S32>>()
                            .Ret<ffi::Buffer<ffi::S32>>()
                            .Attr<int64_t>("allow_update")
                            .Attr<int64_t>("proven"));
@@ -761,26 +698,14 @@ XLA_FFI_DEFINE_HANDLER(kTrace, Trace,
                            .Ctx<ffi::PlatformStream<cudaStream_t>>()
                            .Arg<ffi::Buffer<ffi::S32>>()
                            .Arg<ffi::AnyBuffer>()
-                           .Arg<ffi::Buffer<ffi::S32>>()
                            .Arg<ffi::Buffer<ffi::F32>>()
                            .Arg<ffi::Buffer<ffi::F32>>()
+                           .OptionalArg<ffi::Buffer<ffi::S32>>()
                            .Ret<ffi::AnyBuffer>()
+                           .OptionalRet<ffi::Buffer<ffi::S32>>()
                            .Attr<double>("tmin")
                            .Attr<double>("tmax")
                            .Attr<int64_t>("ray_flags")
-                           .Attr<int64_t>("proven"));
-
-XLA_FFI_DEFINE_HANDLER(kTraceAabbs, TraceAabbs,
-                       ffi::Ffi::Bind()
-                           .Ctx<ffi::PlatformStream<cudaStream_t>>()
-                           .Arg<ffi::Buffer<ffi::S32>>()
-                           .Arg<ffi::AnyBuffer>()
-                           .Arg<ffi::Buffer<ffi::F32>>()
-                           .Arg<ffi::Buffer<ffi::F32>>()
-                           .Ret<ffi::Buffer<ffi::S32>>()
-                           .Ret<ffi::Buffer<ffi::S32>>()
-                           .Attr<double>("tmin")
-                           .Attr<double>("tmax")
                            .Attr<int64_t>("proven"));
 
 }  // namespace
@@ -792,9 +717,7 @@ NB_MODULE(_optix_ffi, m) {
     m.def("handlers", [] {
         nb::dict h;
         h["build"] = nb::capsule(reinterpret_cast<void*>(kBuild));
-        h["build_aabbs"] = nb::capsule(reinterpret_cast<void*>(kBuildAabbs));
         h["trace"] = nb::capsule(reinterpret_cast<void*>(kTrace));
-        h["trace_aabbs"] = nb::capsule(reinterpret_cast<void*>(kTraceAabbs));
         return h;
     });
     m.def("lease", [at](int dev, uintptr_t addr) {

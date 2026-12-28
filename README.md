@@ -43,6 +43,10 @@ return only float32 hits.
    autodiff propagates analytical derivatives without differentiating through
    the BVH.
 
+The same BVH machinery also indexes custom axis-aligned bounding boxes (when
+`faces` is omitted), enabling RT-core broad-phase overlap queries (`all_hits`)
+for point location, neighbor search, and ray-box candidate culling.
+
 ## Benchmarks
 
 Although JAX is fast and can be GPU-accelerated, `opteax` lets you leverage the ray tracing hardware too. To illustrate the scaling difference, compare `jax.jit(opteax.intersect)`
@@ -124,7 +128,9 @@ import opteax
 jax.config.update("jax_enable_x64", True)
 
 scene = opteax.build(vertices, faces)
-hit = jax.jit(opteax.intersect)(scene, origins, directions, smooth_normals=True)
+hit = jax.jit(opteax.intersect, static_argnames="smooth_normals")(
+    scene, origins, directions, smooth_normals=True
+)
 occluded = jax.jit(opteax.any_hit)(scene, origins, directions)
 ```
 
@@ -140,6 +146,37 @@ def loss(vertices):
 
 grad_vertices = jax.jit(jax.grad(loss))(vertices)
 ```
+
+### Bounding-box overlap queries
+
+Passing bounding boxes to `opteax.build` without `faces` (shaped `(N, 2, 3)` or
+`(N, 6)` for `(min_xyz, max_xyz)`) builds a custom-AABB BVH for broad-phase
+point containment, neighbor search, or ray-segment culling with `all_hits`:
+
+```python
+boxes = jnp.array(
+    [
+        [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]],
+        [[0.5, 0.0, 0.0], [2.0, 1.0, 1.0]],
+    ]
+)
+scene = opteax.build(boxes)
+
+# Point-in-box overlap (rechecked at input precision by default; exact=False skips the recheck)
+points = jnp.array([[0.75, 0.5, 0.5]])
+indices, counts = jax.jit(opteax.all_hits, static_argnames="max_hits")(
+    scene, points, max_hits=4
+)
+
+# Ray-segment overlap in [tmin, tmax]
+seg_indices, seg_counts = jax.jit(opteax.all_hits, static_argnames="max_hits")(
+    scene, origins, directions, max_hits=8, tmin=0.0, tmax=1.0
+)
+```
+
+Each query returns up to `max_hits` matching box indices (padded with `-1`)
+alongside the total hit count; if `counts > max_hits`, retry with the reported
+capacity (or pass `max_hits=0` to count first).
 
 ## Acknowledgements
 
